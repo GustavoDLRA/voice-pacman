@@ -65,6 +65,7 @@ class TextGroup(object):
         self.alltext[GAMEOVERTXT] = Text("GAMEOVER!", YELLOW, 10*TILEWIDTH, 20*TILEHEIGHT, size, visible=False)
         self.addText("SCORE", WHITE, 0, 0, size)
         self.addText("LEVEL", WHITE, 23*TILEWIDTH, 0, size)
+        self.alltext[VOICETXT] = Text("", WHITE, 0, 2*TILEHEIGHT, 8)
 
     def update(self, dt):
         for tkey in list(self.alltext.keys()):
@@ -90,6 +91,9 @@ class TextGroup(object):
     def updateText(self, id, value):
         if id in self.alltext.keys():
             self.alltext[id].setText(value)
+
+    def updateVoiceText(self, text):
+        self.updateText(VOICETXT, f"Heard: {text}")
 
     def render(self, screen):
         for tkey in list(self.alltext.keys()):

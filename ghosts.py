@@ -18,6 +18,7 @@ class Ghost(Entity):
         self.mode = ModeController(self)
         self.blinky = blinky
         self.homeNode = node
+        self.setSpeed(100 * GHOST_SPEED_MULTIPLIER)
 
     def update(self, dt):
         self.sprites.update(dt)
@@ -32,6 +33,7 @@ class Ghost(Entity):
         Entity.reset(self)
         self.points = 200
         self.directionMethod = self.goalDirection
+        self.setSpeed(100 * GHOST_SPEED_MULTIPLIER)
 
     def scatter(self):
         self.goal = Vector2()
@@ -42,11 +44,11 @@ class Ghost(Entity):
     def startFreight(self):
         self.mode.setFreightMode()
         if self.mode.current == FREIGHT:
-            self.setSpeed(50)
+            self.setSpeed(50 * GHOST_SPEED_MULTIPLIER)
             self.directionMethod = self.randomDirection         
 
     def normalMode(self):
-        self.setSpeed(100)
+        self.setSpeed(100 * GHOST_SPEED_MULTIPLIER)
         self.directionMethod = self.goalDirection
         self.homeNode.denyAccess(DOWN, self)
 
@@ -59,7 +61,7 @@ class Ghost(Entity):
     def startSpawn(self):
         self.mode.setSpawnMode()
         if self.mode.current == SPAWN:
-            self.setSpeed(150)
+            self.setSpeed(150 * GHOST_SPEED_MULTIPLIER)
             self.directionMethod = self.goalDirection
             self.spawn()
 

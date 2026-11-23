@@ -219,6 +219,7 @@ class GameController(object):
     def checkVoiceEvents(self):
         text = self.voice.get_text()
         if text:
+            self.textgroup.updateVoiceText(text)
             direction = parse_direction(text, self.language)
             if direction is not None:
                 self.pacman.voiceDirection = direction
