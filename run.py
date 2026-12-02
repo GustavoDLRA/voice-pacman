@@ -12,7 +12,7 @@ from sprites import LifeSprites
 from sprites import MazeSprites
 from mazedata import MazeData
 from voice_control import VoiceController
-from voice_commands import parse_direction, hotwords as command_hotwords
+from voice_commands import parse_intents, PAUSE,  hotwords as command_hotwords
 from event_log import EventLog
 
 PTT_KEY = K_LCTRL   # Space is pause; change here (or map a foot pedal to it)
@@ -39,12 +39,14 @@ class GameController(object):
         self.mazesprites = MazeSprites("maze1.txt", "maze1_rotation.txt")
         self.fruitCaptured = []
         self.mazedata = MazeData()
-        # Language options for the game
+        # Title-screen settings: (label, options shown, codes)
         self.menu = [
             ("LANGUAGE", ["ENGLISH", "ESPAÑOL"], ["en", "es"]),
             ("INPUT", ["OPEN MIC", "PUSH-TO-TALK"], ["open", "ptt"]),
+            ("LEFT/RIGHT", ["SCREEN", "PAC-MAN"], ["screen", "pacman"]),
         ]
-        self.menuChoice = [0, 0]   # selected option per row
+        self.menuChoice = [0, 0, 0]   # selected option per row
+        self.lr_frame = "screen"
         self.menuRow = 0           # row the cursor is on
         self.language = "en"
         self.input_mode = "open"
@@ -76,6 +78,7 @@ class GameController(object):
         self.mazedata.obj.setPortalPairs(self.nodes)
         self.mazedata.obj.connectHomeNodes(self.nodes)
         self.pacman = Pacman(self.nodes.getNodeFromTiles(*self.mazedata.obj.pacmanStart))
+        self.pacman.lrFrame = self.lr_frame
         self.pellets = PelletGroup(self.mazedata.obj.name+".txt")
         self.ghosts = GhostGroup(self.nodes.getStartTempNode(), self.pacman)
         self.ghosts.pinky.setStartNode(self.nodes.getNodeFromTiles(*self.mazedata.obj.addOffset(2, 3)))
@@ -90,7 +93,7 @@ class GameController(object):
         self.mazedata.obj.denyGhostsAccess(self.ghosts, self.nodes)
         self.title_screen = False
         self.log.log("level_start", level=self.level, maze=self.mazedata.obj.name,
-                     language=self.language, input_mode=self.input_mode)
+                     language=self.language, input_mode=self.input_mode, lr_frame=self.lr_frame)
             
             
 
@@ -130,6 +133,7 @@ class GameController(object):
             if afterPauseMethod is not None:
                 afterPauseMethod()
         self.checkShadowEvents()
+        self.checkPacmanEvents()
         self.checkEvents()
         self.render()
 
@@ -188,15 +192,7 @@ class GameController(object):
                     if event.key == PTT_KEY:
                         self.setPTT(True)
                     if event.key == K_SPACE:
-                        if self.pacman.alive:
-                            self.pause.setPause(playerPaused=True)
-                            self.log.log("pause" if self.pause.paused else "unpause")
-                            if not self.pause.paused:
-                                self.textgroup.hideText()
-                                self.showEntities()
-                            else:
-                                self.textgroup.showText(PAUSETXT)
-                                self.hideEntities()
+                        self.togglePlayerPause()
                 else:
                     if event.key in (K_UP, K_DOWN):
                         step = -1 if event.key == K_UP else 1
@@ -255,13 +251,16 @@ class GameController(object):
             return
         text, meta = utterance
         self.textgroup.updateVoiceText(text)
-        direction = parse_direction(text, self.language)
+        intents = parse_intents(text, self.language)
         meta = dict(meta)
-        meta.pop("rejected", None)   # already in the matching "utterance" event
-        self.log.log("voice_command", direction=direction,
+        meta.pop("rejected", None)
+        self.log.log("voice_command",
+                     intents=[[i.kind, i.direction, i.frame, i.words] for i in intents],
                      **self.textFields(text, meta.get("ptt_held")), **meta)
-        if direction is not None:
-            self.pacman.voiceDirection = direction
+        if any(i.kind == PAUSE for i in intents):
+            self.togglePlayerPause(source="voice")
+            return   # anything said along with "pause" is dropped
+        self.pacman.handleIntents(intents, meta)
 
     def discardVoiceText(self):
         utterance = self.voice.get_utterance()
@@ -276,6 +275,7 @@ class GameController(object):
             old, new, source = self.pacman.turnEvent
             self.log.log("turn", old=old, new=new, source=source)
             self.pacman.turnEvent = None
+
     def render(self):
         self.screen.blit(self.background, (0, 0))
         if not self.title_screen:
@@ -297,6 +297,7 @@ class GameController(object):
                 y = SCREENHEIGHT - self.fruitCaptured[i].get_height()
                 self.screen.blit(self.fruitCaptured[i], (x, y))
         else:
+            self.titleText.render(self.screen)
             for text in self.menuTexts:
                 text.render(self.screen)
             self.hintText.render(self.screen)
@@ -337,7 +338,7 @@ class GameController(object):
         self.setTitleScreenBackground()
         self.titleText = Text("PACMAN", YELLOW, 32, 10, 64)
         self.menuTexts = [Text("", WHITE, 32, 220 + 40 * i, 12) for i in range(len(self.menu))]
-        self.hintText = Text("ARROWS: CHOOSE   ENTER: START", WHITE, 32, 340, 8)
+        self.hintText = Text("ARROWS: CHOOSE   ENTER: START", WHITE, 32, 360, 8)
         self.setPTT(False)   # never carry a held talk key into the menu
         self.updateMenu()
         
@@ -353,7 +354,7 @@ class GameController(object):
         Everything else is reduced to a word count."""
         if text is None:
             return {"n_words": 0, "is_command": False}
-        is_command = parse_direction(text, self.language) is not None
+        is_command = bool(parse_intents(text, self.language))
         fields = {"n_words": len(text.split()), "is_command": is_command}
         if is_command or ptt_held or LOG_CHATTER_TEXT:
             fields["text"] = text
@@ -366,7 +367,7 @@ class GameController(object):
             e.update(self.textFields(text, e["ptt_held"]))
             if rejected:
                 keep = (LOG_CHATTER_TEXT or e["ptt_held"]
-                        or any(parse_direction(r, self.language) for r in rejected))
+                        or any(parse_intents(r, self.language) for r in rejected))
                 e["rejected"] = rejected if keep else len(rejected)
             self.log.log("utterance", **e)
 
@@ -379,6 +380,7 @@ class GameController(object):
         self.log.log("ptt_down" if pressed else "ptt_up")
 
     def applyMenu(self):
+        self.lr_frame = self.menu[2][2][self.menuChoice[2]]
         self.language = self.menu[0][2][self.menuChoice[0]]
         self.input_mode = self.menu[1][2][self.menuChoice[1]]
         self.voice.language = self.language
@@ -390,7 +392,28 @@ class GameController(object):
         for i, text in enumerate(self.menuTexts):
             label, options, _ = self.menu[i]
             text.color = YELLOW if i == self.menuRow else WHITE
-            text.setText(f"{label:<8} < {options[self.menuChoice[i]]} >")
+            text.setText(f"{label:<10} < {options[self.menuChoice[i]]} >")
+
+    def togglePlayerPause(self, source="key"):
+        if not self.pacman.alive:
+            return
+        self.pause.setPause(playerPaused=True)
+        if not self.pause.paused:
+            self.textgroup.hideText()
+            self.showEntities()
+        else:
+            self.textgroup.showText(PAUSETXT)
+            self.hideEntities()
+        self.log.log("pause" if self.pause.paused else "unpause", source=source)
+
+    def checkPacmanEvents(self):
+        pacman = getattr(self, "pacman", None)   # doesn't exist before the first game
+        if pacman is None:
+            return
+        for e in pacman.events:
+            name, t = e.pop("event"), e.pop("t")
+            self.log.log("cmd_" + name, t=t, **e)
+        pacman.events.clear()
 
 
 

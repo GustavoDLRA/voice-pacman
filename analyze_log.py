@@ -10,9 +10,9 @@ Three numbers per recognized phrase, all measured from speech_end
 
   recognition  speech_end -> text ready      (endpoint wait + Whisper)
   to_game      speech_end -> command applied  (the system part of L)
-  to_turn      speech_end -> Pac-Man turned   (adds waiting for a junction,
-                                               so it depends on maze geometry
-                                               and is NOT part of L)
+  to_turn      speech_end -> turn executed or reversed   (includes waiting for a junction,
+                                                          so it depends on maze geometry
+                                                          and is NOT part of L)
 """
 
 import json
@@ -31,6 +31,9 @@ def summarize(name, values):
     print(f"  {name:<12} n={len(v):<4} median={statistics.median(v):6.3f}s  "
           f"mean={statistics.mean(v):6.3f}s  p90={p90:6.3f}s")
 
+def is_cmd(c):
+    return bool(c.get("intents")) or c.get("direction") is not None
+
 
 def main(path):
     with open(path, encoding="utf-8") as f:
@@ -39,31 +42,31 @@ def main(path):
 
     commands = [e for e in events
                 if e["event"] == "voice_command" and e.get("speech_end") is not None]
-    parsed = [c for c in commands if c["direction"] is not None]
+    parsed = [c for c in commands if is_cmd(c)]
     discarded = [e for e in events if e["event"] == "voice_discarded"]
 
     recognition = [c["transcribed"] - c["speech_end"] for c in commands]
     to_game = [c["t"] - c["speech_end"] for c in commands]
 
-    to_turn = []
-    for i, c in enumerate(events):
-        if c["event"] != "voice_command" or c.get("direction") is None:
-            continue
-        for e in events[i + 1:]:
-            if e["event"] == "voice_command" and e.get("direction") is not None:
-                break  # superseded by a newer command before it ever turned
-            if e["event"] == "turn" and e["source"] == "voice" and e["new"] == c["direction"]:
-                to_turn.append(e["t"] - c["speech_end"])
-                break
+    to_turn = [e["t"] - e["speech_end"] for e in events
+               if e["event"] in ("cmd_turn_executed", "cmd_reversed")
+               and e.get("speech_end") is not None]
 
     print(f"Session: {path}")
-    print(f"  phrases recognized: {len(commands)}   parsed to a direction: {len(parsed)}   "
+    print(f"  phrases recognized: {len(commands)}   parsed to a command: {len(parsed)}   "
           f"discarded while paused: {len(discarded)}")
     summarize("recognition", recognition)
     summarize("to_game", to_game)
     summarize("to_turn", to_turn)
 
-    unparsed = [c for c in commands if c["direction"] is None]
+    from collections import Counter
+    life = Counter(e["event"][4:] for e in events if e["event"].startswith("cmd_"))
+    if life:
+        print("  commands: " + ", ".join(f"{k}={v}" for k, v in sorted(life.items())))
+        rer = sum(1 for e in events if e["event"] == "cmd_turn_executed" and e.get("reresolved"))
+        print(f"  relative turns re-resolved after a heading change: {rer}")
+
+    unparsed = [c for c in commands if not is_cmd(c)]
     if unparsed:
         print(f"  non-command phrases: {len(unparsed)} (text withheld if LOG_CHATTER_TEXT was off)")
         for c in unparsed[:15]:
