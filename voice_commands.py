@@ -103,8 +103,8 @@ VOCAB = {
 # Words to bias Whisper toward. Kept to the core movement words: every
 # extra hotword also nudges ordinary chatter toward command words.
 HOTWORDS = {
-    "en": "up down left right back straight",
-    "es": "arriba abajo izquierda derecha atrás recto",
+    "en": "up down left right back straight faster slower",
+    "es": "arriba abajo izquierda derecha atrás recto rápido lento",
 }
 
 _CLAUSE_SPLIT = re.compile(r"[,.;:!?¡¿…]+")

@@ -51,6 +51,7 @@ class GameController(object):
         self.language = "en"
         self.input_mode = "open"
         self.ptt_down = False
+        self.voiceHold = False
         self.voice = VoiceController(device=None, language=self.language, compute_device="cuda",
                                      mode=self.input_mode, hotwords=command_hotwords(self.language))
         self.voice.start()
@@ -111,7 +112,7 @@ class GameController(object):
                 self.checkGhostEvents()
                 self.checkFruitEvents()
                 self.checkVoiceEvents()
-            else:
+            elif not self.voiceHold:
                 self.discardVoiceText()
             if self.pacman.alive:
                 if not self.pause.paused:
@@ -152,6 +153,7 @@ class GameController(object):
                     self.log.log("ghost_eaten", ghost=ghost.name, points=ghost.points)
                     self.ghosts.updatePoints()
                     self.pause.setPause(pauseTime=1, func=self.showEntities)
+                    self.voiceHold = True   # keep commands said during this short freeze
                     ghost.startSpawn()
                     self.nodes.allowHomeAccess(ghost)
                 elif ghost.mode.current is not SPAWN:
@@ -170,6 +172,7 @@ class GameController(object):
 
     def showEntities(self):
         self.pacman.visible = True
+        self.voiceHold = False
         self.ghosts.show()
 
     def hideEntities(self):
