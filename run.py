@@ -12,8 +12,11 @@ from sprites import LifeSprites
 from sprites import MazeSprites
 from mazedata import MazeData
 from voice_control import VoiceController
-from voice_commands import parse_direction
+from voice_commands import parse_direction, hotwords as command_hotwords
+from event_log import EventLog
 
+PTT_KEY = K_LCTRL   # Space is pause; change here (or map a foot pedal to it)
+LOG_CHATTER_TEXT = True   # False for participant studies unless consent covers transcripts
 
 class GameController(object):
     def __init__(self):
@@ -37,12 +40,22 @@ class GameController(object):
         self.fruitCaptured = []
         self.mazedata = MazeData()
         # Language options for the game
-        self.language_options = ["ENGLISH", "ESPAÑOL"]
-        self.language_codes = ["en", "es"]
-        self.selected_language_index = 0
-        self.language = self.language_codes[self.selected_language_index]
-        self.voice = VoiceController(device=None, language=self.language, compute_device="cuda")
+        self.menu = [
+            ("LANGUAGE", ["ENGLISH", "ESPAÑOL"], ["en", "es"]),
+            ("INPUT", ["OPEN MIC", "PUSH-TO-TALK"], ["open", "ptt"]),
+        ]
+        self.menuChoice = [0, 0]   # selected option per row
+        self.menuRow = 0           # row the cursor is on
+        self.language = "en"
+        self.input_mode = "open"
+        self.ptt_down = False
+        self.voice = VoiceController(device=None, language=self.language, compute_device="cuda",
+                                     mode=self.input_mode, hotwords=command_hotwords(self.language))
         self.voice.start()
+        self.log = EventLog()
+        self.log.log("session_start", model=self.voice.model_name,
+                     input_mode=self.voice.mode,
+                     ghost_speed_multiplier=GHOST_SPEED_MULTIPLIER)
 
     def setBackground(self):
         self.background_norm = pygame.surface.Surface(SCREENSIZE).convert()
@@ -76,6 +89,8 @@ class GameController(object):
         self.ghosts.clyde.startNode.denyAccess(LEFT, self.ghosts.clyde)
         self.mazedata.obj.denyGhostsAccess(self.ghosts, self.nodes)
         self.title_screen = False
+        self.log.log("level_start", level=self.level, maze=self.mazedata.obj.name,
+                     language=self.language, input_mode=self.input_mode)
             
             
 
@@ -93,9 +108,12 @@ class GameController(object):
                 self.checkGhostEvents()
                 self.checkFruitEvents()
                 self.checkVoiceEvents()
+            else:
+                self.discardVoiceText()
             if self.pacman.alive:
                 if not self.pause.paused:
                     self.pacman.update(dt)
+                    self.checkTurnEvents()
             else:
                 self.pacman.update(dt)
 
@@ -111,6 +129,7 @@ class GameController(object):
             afterPauseMethod = self.pause.update(dt)
             if afterPauseMethod is not None:
                 afterPauseMethod()
+        self.checkShadowEvents()
         self.checkEvents()
         self.render()
 
@@ -126,6 +145,7 @@ class GameController(object):
                     ghost.visible = False
                     self.updateScore(ghost.points)
                     self.textgroup.addText(str(ghost.points), WHITE, ghost.position.x, ghost.position.y, 8, time=1)
+                    self.log.log("ghost_eaten", ghost=ghost.name, points=ghost.points)
                     self.ghosts.updatePoints()
                     self.pause.setPause(pauseTime=1, func=self.showEntities)
                     ghost.startSpawn()
@@ -135,8 +155,10 @@ class GameController(object):
                         self.lives -= 1
                         self.lifesprites.removeImage()
                         self.pacman.die()
+                        self.log.log("death", lives=self.lives, ghost=ghost.name, ghost_mode=ghost.mode.current)
                         self.ghosts.hide()
                         if self.lives <= 0:
+                            self.log.log("game_over", score=self.score, level=self.level)
                             self.textgroup.showText(GAMEOVERTXT)
                             self.pause.setPause(pauseTime=3, func=self.restartGame)
                         else:
@@ -154,13 +176,21 @@ class GameController(object):
     def checkEvents(self):
         for event in pygame.event.get():
             if event.type == QUIT:
+                self.log.log("session_end", score=self.score)
+                self.log.close()
                 self.voice.stop()
                 exit()
+            elif event.type == KEYUP:
+                if event.key == PTT_KEY:
+                    self.setPTT(False)
             elif event.type == KEYDOWN:
                 if not self.title_screen:
+                    if event.key == PTT_KEY:
+                        self.setPTT(True)
                     if event.key == K_SPACE:
                         if self.pacman.alive:
                             self.pause.setPause(playerPaused=True)
+                            self.log.log("pause" if self.pause.paused else "unpause")
                             if not self.pause.paused:
                                 self.textgroup.hideText()
                                 self.showEntities()
@@ -168,15 +198,17 @@ class GameController(object):
                                 self.textgroup.showText(PAUSETXT)
                                 self.hideEntities()
                 else:
-                    if event.key == K_UP:
-                        self.selected_language_index = (self.selected_language_index - 1) % len(self.language_options)
-                        self.updateLanguageSelection()
-                    elif event.key == K_DOWN:
-                        self.selected_language_index = (self.selected_language_index + 1) % len(self.language_options)
-                        self.updateLanguageSelection()
+                    if event.key in (K_UP, K_DOWN):
+                        step = -1 if event.key == K_UP else 1
+                        self.menuRow = (self.menuRow + step) % len(self.menu)
+                        self.updateMenu()
+                    elif event.key in (K_LEFT, K_RIGHT):
+                        step = -1 if event.key == K_LEFT else 1
+                        n = len(self.menu[self.menuRow][1])
+                        self.menuChoice[self.menuRow] = (self.menuChoice[self.menuRow] + step) % n
+                        self.updateMenu()
                     elif event.key == K_RETURN:
-                        self.language = self.language_codes[self.selected_language_index]
-                        self.voice.language = self.language
+                        self.applyMenu()
                         self.startGame()
 
 
@@ -193,6 +225,7 @@ class GameController(object):
             if pellet.name == POWERPELLET:
                 self.ghosts.startFreight()
             if self.pellets.isEmpty():
+                self.log.log("level_complete", level=self.level, score=self.score)
                 self.flashBG = True
                 self.hideEntities()
                 self.pause.setPause(pauseTime=3, func=self.nextLevel)
@@ -217,13 +250,32 @@ class GameController(object):
                 self.fruit = None
 
     def checkVoiceEvents(self):
-        text = self.voice.get_text()
-        if text:
-            self.textgroup.updateVoiceText(text)
-            direction = parse_direction(text, self.language)
-            if direction is not None:
-                self.pacman.voiceDirection = direction
+        utterance = self.voice.get_utterance()
+        if utterance is None:
+            return
+        text, meta = utterance
+        self.textgroup.updateVoiceText(text)
+        direction = parse_direction(text, self.language)
+        meta = dict(meta)
+        meta.pop("rejected", None)   # already in the matching "utterance" event
+        self.log.log("voice_command", direction=direction,
+                     **self.textFields(text, meta.get("ptt_held")), **meta)
+        if direction is not None:
+            self.pacman.voiceDirection = direction
 
+    def discardVoiceText(self):
+        utterance = self.voice.get_utterance()
+        if utterance is not None:
+            text, meta = utterance
+            meta = dict(meta)
+            meta.pop("rejected", None)
+            self.log.log("voice_discarded", **self.textFields(text, meta.get("ptt_held")), **meta)
+
+    def checkTurnEvents(self):
+        if self.pacman.turnEvent is not None:
+            old, new, source = self.pacman.turnEvent
+            self.log.log("turn", old=old, new=new, source=source)
+            self.pacman.turnEvent = None
     def render(self):
         self.screen.blit(self.background, (0, 0))
         if not self.title_screen:
@@ -245,9 +297,9 @@ class GameController(object):
                 y = SCREENHEIGHT - self.fruitCaptured[i].get_height()
                 self.screen.blit(self.fruitCaptured[i], (x, y))
         else:
-            self.titleText.render(self.screen) 
-            for text in self.languageTexts:
+            for text in self.menuTexts:
                 text.render(self.screen)
+            self.hintText.render(self.screen)
 
         pygame.display.update()
 
@@ -284,22 +336,61 @@ class GameController(object):
         self.title_screen = True
         self.setTitleScreenBackground()
         self.titleText = Text("PACMAN", YELLOW, 32, 10, 64)
-        self.languageTexts = [
-            Text(self.language_options[0], WHITE, 100, 220, 16),
-            Text(self.language_options[1], WHITE, 100, 260, 16),
-        ]
-        self.updateLanguageSelection()
+        self.menuTexts = [Text("", WHITE, 32, 220 + 40 * i, 12) for i in range(len(self.menu))]
+        self.hintText = Text("ARROWS: CHOOSE   ENTER: START", WHITE, 32, 340, 8)
+        self.setPTT(False)   # never carry a held talk key into the menu
+        self.updateMenu()
         
 
     def setTitleScreenBackground(self):
         self.background = pygame.surface.Surface(SCREENSIZE).convert()
         self.background.fill(BLACK)
 
-    def updateLanguageSelection(self):
-        for i, text in enumerate(self.languageTexts):
-            text.color = YELLOW if i == self.selected_language_index else WHITE
-            text.createLabel()
 
+    def textFields(self, text, ptt_held):
+        """Privacy rule for logs: raw text only for commands or speech the
+        player deliberately addressed to the game (talk key held).
+        Everything else is reduced to a word count."""
+        if text is None:
+            return {"n_words": 0, "is_command": False}
+        is_command = parse_direction(text, self.language) is not None
+        fields = {"n_words": len(text.split()), "is_command": is_command}
+        if is_command or ptt_held or LOG_CHATTER_TEXT:
+            fields["text"] = text
+        return fields
+
+    def checkShadowEvents(self):
+        for e in self.voice.get_shadow_events():
+            text = e.pop("text")
+            rejected = e.pop("rejected", None) or []
+            e.update(self.textFields(text, e["ptt_held"]))
+            if rejected:
+                keep = (LOG_CHATTER_TEXT or e["ptt_held"]
+                        or any(parse_direction(r, self.language) for r in rejected))
+                e["rejected"] = rejected if keep else len(rejected)
+            self.log.log("utterance", **e)
+
+    def setPTT(self, pressed):
+        if self.input_mode != "ptt" or pressed == self.ptt_down:
+            return
+        self.ptt_down = pressed
+        self.voice.set_ptt(pressed)
+        self.textgroup.updatePTT(self.input_mode, pressed)
+        self.log.log("ptt_down" if pressed else "ptt_up")
+
+    def applyMenu(self):
+        self.language = self.menu[0][2][self.menuChoice[0]]
+        self.input_mode = self.menu[1][2][self.menuChoice[1]]
+        self.voice.language = self.language
+        self.voice.hotwords = command_hotwords(self.language)
+        self.voice.mode = self.input_mode
+        self.textgroup.updatePTT(self.input_mode, False)
+
+    def updateMenu(self):
+        for i, text in enumerate(self.menuTexts):
+            label, options, _ = self.menu[i]
+            text.color = YELLOW if i == self.menuRow else WHITE
+            text.setText(f"{label:<8} < {options[self.menuChoice[i]]} >")
 
 
 

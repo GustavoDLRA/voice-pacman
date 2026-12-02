@@ -16,26 +16,27 @@ class Pacman(Entity):
         self.alive = True
         self.sprites = PacmanSprites(self)
         self.voiceDirection = None
+        self.inputSource = None   # "key" / "voice" / None
+        self.turnEvent = None     # (old, new, source); read and cleared by GameController
 
 
     def getValidKey(self):
         keyp_pressed = pygame.key.get_pressed()
-        if keyp_pressed[K_UP]:
-            return UP
-        if keyp_pressed[K_DOWN]:
-            return DOWN
-        if keyp_pressed[K_LEFT]:
-            return LEFT
-        if keyp_pressed[K_RIGHT]:
-            return RIGHT
+        for key, direction in ((K_UP, UP), (K_DOWN, DOWN), (K_LEFT, LEFT), (K_RIGHT, RIGHT)):
+            if keyp_pressed[key]:
+                self.inputSource = "key"
+                return direction
         if self.voiceDirection is not None:
+            self.inputSource = "voice"
             return self.voiceDirection
+        self.inputSource = None
         return STOP
 
     def update(self, dt):
         self.sprites.update(dt)
         self.position += self.directions[self.direction] * self.speed * dt
         direction = self.getValidKey()
+        oldDirection = self.direction
 
         if self.overshotTarget():
             self.node = self.target
@@ -52,6 +53,8 @@ class Pacman(Entity):
         else:
             if self.oppositeDirection(direction):
                 self.reverseDirection()
+        if self.direction != oldDirection:
+            self.turnEvent = (oldDirection, self.direction, self.inputSource)
             
     def eatPellets(self, pelletList):
         for pellet in pelletList:
@@ -76,6 +79,8 @@ class Pacman(Entity):
         self.setBetweenNodes(LEFT)
         self.alive = True
         self.voiceDirection = None
+        self.inputSource = None   # "key" / "voice" / None
+        self.turnEvent = None     # (old, new, source); read and cleared by GameController
         self.image = self.sprites.getStartImage()
         self.sprites.reset()
 

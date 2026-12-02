@@ -45,6 +45,11 @@ def parse_direction(text, language):
             return commands[word]
     return None
 
+def hotwords(language):
+    """The command words for `language` as one space-separated string,
+    for Whisper's hotword biasing (see VoiceController)."""
+    return " ".join(COMMANDS.get(language, {})) or None
+
 if __name__ == "__main__":
     tests = [
         ("Left.", "en", LEFT),

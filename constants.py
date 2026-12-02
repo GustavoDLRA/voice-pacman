@@ -45,5 +45,7 @@ READYTXT = 2
 PAUSETXT = 3
 GAMEOVERTXT = 4
 
-GHOST_SPEED_MULTIPLIER = 0.25  # ghosts run at 50% speed to compensate for voice-command latency
+GHOST_SPEED_MULTIPLIER = 0.25  # ghosts run at 25% speed to compensate for voice-command latency
 VOICETXT = 5
+
+PTTTXT = 6

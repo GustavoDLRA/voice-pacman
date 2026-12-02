@@ -66,6 +66,7 @@ class TextGroup(object):
         self.addText("SCORE", WHITE, 0, 0, size)
         self.addText("LEVEL", WHITE, 23*TILEWIDTH, 0, size)
         self.alltext[VOICETXT] = Text("", WHITE, 0, 2*TILEHEIGHT, 8)
+        self.alltext[PTTTXT] = Text("", WHITE, 23*TILEWIDTH, 2*TILEHEIGHT, 8)
 
     def update(self, dt):
         for tkey in list(self.alltext.keys()):
@@ -98,3 +99,13 @@ class TextGroup(object):
     def render(self, screen):
         for tkey in list(self.alltext.keys()):
             self.alltext[tkey].render(screen)
+
+    def updatePTT(self, mode, held):
+        """Push-to-talk indicator: hidden in open-mic mode, 'PTT' while
+        idle, yellow 'TALK' while the key is held."""
+        label = self.alltext[PTTTXT]
+        if mode != "ptt":
+            label.setText("")
+            return
+        label.color = YELLOW if held else WHITE
+        label.setText("TALK" if held else "PTT")

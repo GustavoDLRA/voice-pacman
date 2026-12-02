@@ -32,13 +32,19 @@ _ensure_cuda_libs_on_path()
 
 
 
+import collections
+import itertools
 import queue
 import threading
+import time
 
 import numpy as np
 import sounddevice as sd
 
+from vad_segmenter import VadSegmenter
+
 TARGET_SR = 16000  # Whisper model sample rate
+BLOCK_S = 0.032    # audio callback block: one VAD frame, so decisions are never held back
 
 def _resample_to_16k(audio: np.ndarray, orig_sr: int) -> np.ndarray:
     if orig_sr == TARGET_SR:
@@ -54,8 +60,11 @@ def _resample_to_16k(audio: np.ndarray, orig_sr: int) -> np.ndarray:
         return np.interp(x_new, x_old, audio).astype(np.float32)
 
 class VoiceController:
-    def __init__(self, device=None, language="en", model="large-v3-turbo", 
-                 compute_device="cuda", compute_type=None, chunk_duration=4.0,
+    MODES = ("open", "ptt")
+
+    def __init__(self, device=None, language="en", model="large-v3-turbo",
+                 compute_device="cuda", compute_type=None, mode="open",
+                 beam_size=1, hotwords=None,
                  max_no_speech_prob = 0.6, min_avg_logprob=-1.0):
 
         self.device = device
@@ -63,26 +72,34 @@ class VoiceController:
         self.model_name = model
         self.compute_device = compute_device
         self.compute_type = compute_type or ("float16" if compute_device == "cuda" else "int8")
-        self.chunk_duration = chunk_duration
+        self.mode = mode            # "open" (VAD decides) or "ptt" (talk key decides)
+        self.beam_size = beam_size
+        self.hotwords = hotwords    # str of words to bias Whisper toward, or None
         self.max_no_speech_prob = max_no_speech_prob
         self.min_avg_logprob = min_avg_logprob
 
         self.model = None
         self.model_ready = threading.Event()
         self.error = None
+        self.segmenter = None
 
         self._raw_queue = queue.Queue(maxsize=400)
-        self._chunk_queue = queue.Queue(maxsize=4)
+        # (priority, seq, utterance, deliver): deliverable utterances (0) are
+        # transcribed before shadow-only ones (1), so logging chatter never
+        # delays a command.
+        self._utt_queue = queue.PriorityQueue(maxsize=16)
+        self._seq = itertools.count()
         self._stop_event = threading.Event()
 
-        self._latest_text = None
+        self._latest = None  # (text, meta) or None
         self._latest_lock = threading.Lock()
+        # Every utterance the segmenter produced, delivered or not, for logging.
+        self._shadow = collections.deque(maxlen=200)
 
         self._stream = None
         self._threads = []
         self._samplerate = None
         self._channels = None
-        self._frames_per_chunk = None
 
     # --- lifecycle --------------------------------------------------------------------------------------
 
@@ -100,12 +117,30 @@ class VoiceController:
     def is_ready(self):
         return self.model_ready.is_set()
 
-    def get_text(self):
-        """Non-blocking. Returns the most recent recognized phrase (str) or
-        None, and clears it so the same phrase is never read twice."""
+    def set_ptt(self, pressed):
+        """Call from the game loop on talk-key down/up."""
+        if self.segmenter is not None:
+            self.segmenter.set_ptt(pressed, time.perf_counter())
+
+    def get_utterance(self):
+        """Non-blocking. Returns (text, meta) for the most recent phrase, or
+        None, and clears it. meta holds perf_counter() timestamps:
+        speech_end, closed, transcribed (plus source/ptt_held/...)."""
         with self._latest_lock:
-            text, self._latest_text = self._latest_text, None
-        return text
+            item, self._latest = self._latest, None
+        return item
+
+    def get_text(self):
+        item = self.get_utterance()
+        return item[0] if item else None
+
+    def get_shadow_events(self):
+        """Non-blocking. Returns and clears the list of every utterance
+        segmented since the last call (dicts), for the game to log."""
+        events = []
+        while self._shadow:
+            events.append(self._shadow.popleft())
+        return events
 
     # --- internals --------------------------------------------------------------------------------------
 
@@ -115,6 +150,12 @@ class VoiceController:
             from faster_whisper import WhisperModel
             self.model = WhisperModel(self.model_name, device=self.compute_device,
                                     compute_type=self.compute_type)
+            self.segmenter = VadSegmenter()
+            # Warm-up: the first CUDA transcription is slow. Do it now on
+            # silence so the player's first command isn't the slow one.
+            segments, _ = self.model.transcribe(np.zeros(TARGET_SR, dtype=np.float32),
+                                                language=self.language, beam_size=1)
+            list(segments)   # transcribe() is lazy; consuming it runs the decoder
             self.model_ready.set()
             print("[voice] model ready.")
         except Exception as e:
@@ -126,58 +167,73 @@ class VoiceController:
 
         try:
             devinfo = sd.query_devices(self.device, "input")
-            self._samplerate = int(devinfo["default_samplerate"])
             self._channels = min(devinfo["max_input_channels"], 2) or 1
-            self._frames_per_chunk = int(self._samplerate * self.chunk_duration)
+            # Ask for 16 kHz directly (PipeWire/Pulse resample properly);
+            # fall back to the device's native rate if it refuses.
+            try:
+                sd.check_input_settings(device=self.device, samplerate=TARGET_SR,
+                                        channels=self._channels)
+                self._samplerate = TARGET_SR
+            except Exception:
+                self._samplerate = int(devinfo["default_samplerate"])
 
             self._stream = sd.InputStream(
                 device=self.device,
                 samplerate=self._samplerate,
                 channels=self._channels,
                 callback=self._audio_callback,
-                blocksize=int(self._samplerate * 0.2),
-                latency="high",
+                blocksize=int(self._samplerate * BLOCK_S),
+                latency="low",
             )
             self._stream.start()
-            print(f"[voice] listening on device {devinfo['name']!r} ({self._samplerate}Hz, {self._channels}ch)")
+            print(f"[voice] listening on device {devinfo['name']!r} ({self._samplerate}Hz, {self._channels}ch), mode={self.mode}")
         except Exception as e:
             self.error = f"Failed to open audio input device {self.device!r}: {e}"
             return
 
-        chunker = threading.Thread(target=self._chunker_loop, daemon=True)
+        segmenter = threading.Thread(target=self._segmenter_loop, daemon=True)
         transcriber = threading.Thread(target=self._transcriber_loop, daemon=True)
-        chunker.start()
+        segmenter.start()
         transcriber.start()
-        self._threads = [chunker, transcriber]
+        self._threads = [segmenter, transcriber]
 
     def _audio_callback(self, indata, frames, time_info, status):
         try:
-            self._raw_queue.put_nowait(indata.copy())
+            self._raw_queue.put_nowait((time.perf_counter(), indata.copy()))
         except queue.Full:
             pass # fell behind; drop rather than block the audio driver
 
-    def _chunker_loop(self):
-        buffer = []
-        total = 0
+    def _segmenter_loop(self):
         while not self._stop_event.is_set():
             try:
-                block = self._raw_queue.get(timeout=0.5)
+                arrived, block = self._raw_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
-            buffer.append(block)
-            total += len(block)
-            if total < self._frames_per_chunk:
-                continue
-            audio_data = np.concatenate(buffer)[:self._frames_per_chunk]
-            buffer, total = [], 0
-            try:
-                self._chunk_queue.put_nowait(audio_data)
-            except queue.Full:
-                try:
-                    self._chunk_queue.get_nowait()  # drop oldest chunk
-                except queue.Empty:
-                    pass
-                self._chunk_queue.put_nowait(audio_data)
+            block = block.reshape(-1, self._channels).mean(axis=1).astype(np.float32)
+            block = _resample_to_16k(block, self._samplerate)
+            for utt in self.segmenter.feed(block, arrived):
+                self._route(utt)
+
+    def _route(self, utt):
+        """Decide, per utterance, whether it goes to the game (deliver) and
+        whether it is worth transcribing at all."""
+        if self.mode == "ptt":
+            deliver = utt.source == "ptt"
+            # A VAD segment spoken while the key was held is the same speech
+            # as the PTT utterance: log its boundaries only. VAD segments with
+            # the key up are chatter -> transcribe them as labeled negatives.
+            transcribe = deliver or (utt.source == "vad" and not utt.ptt_held)
+        else:
+            deliver = utt.source == "vad"
+            transcribe = deliver
+        if not transcribe:
+            self._record(utt, deliver=False, text=None)
+            return
+        item = (0 if deliver else 1, next(self._seq), utt, deliver)
+        try:
+            self._utt_queue.put_nowait(item)
+        except queue.Full:
+            self._record(utt, deliver=False, text=None, dropped=True)
 
     def _transcriber_loop(self):
         self.model_ready.wait()
@@ -185,23 +241,21 @@ class VoiceController:
             if self.error:
                 return
             try:
-                audio_data = self._chunk_queue.get(timeout=0.5)
+                _, _, utt, deliver = self._utt_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
 
-            if self._channels > 1:
-                audio_data = audio_data.reshape(-1, self._channels).mean(axis=1)
-            audio_data = audio_data.astype(np.float32).flatten()
-            audio_data = _resample_to_16k(audio_data, self._samplerate)
-
             segments, info = self.model.transcribe(
-                audio_data,
+                utt.audio,
                 language=self.language,
-                beam_size=5,
-                vad_filter=True,
+                beam_size=self.beam_size,
+                vad_filter=False,          # already segmented
                 without_timestamps=True,
+                condition_on_previous_text=False,
+                hotwords=self.hotwords or None,
             )
 
+            texts, rejected = [], []
             for segment in segments:
                 text = segment.text.strip()
                 if not text:
@@ -211,25 +265,49 @@ class VoiceController:
                     segment.avg_logprob < self.min_avg_logprob
                 )
                 if looks_hallucinated:
+                    rejected.append(text)
                     continue
+                texts.append(text)
+            text = " ".join(texts) or None
+
+            meta = self._record(utt, deliver=deliver and text is not None,
+                                text=text, rejected=rejected or None)
+            if deliver and text:
                 with self._latest_lock:
-                    self._latest_text = text
+                    self._latest = (text, meta)
+
+    def _record(self, utt, deliver, text, **extra):
+        meta = {
+            "source": utt.source,
+            "t_start": utt.t_start,
+            "speech_end": utt.speech_end,
+            "closed": utt.t_closed,
+            "transcribed": time.perf_counter() if text is not None else None,
+            "duration": round(len(utt.audio) / TARGET_SR, 3),
+            "ptt_held": utt.ptt_held,
+            "truncated": utt.truncated,
+            "mode": self.mode,
+            **extra,
+        }
+        self._shadow.append({**meta, "delivered": deliver, "text": text})
+        return meta
 
 if __name__ == "__main__":
-    # Quick standalone check that the refactor didn't break anything --
-    # same idea as the old script, just driven through the class now.
+    # Standalone check: speak and watch what is segmented, delivered and how
+    # fast. Open-mic mode only (no key to press outside the game).
     import argparse
-    import time
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", type=int, default=None)
     parser.add_argument("--language", type=str, default="en")
     parser.add_argument("--model", type=str, default="large-v3-turbo")
     parser.add_argument("--compute-device", type=str, default="cuda", choices=["cuda", "cpu"])
+    parser.add_argument("--hotwords", type=str, default=None)
     args = parser.parse_args()
 
-    vc = VoiceController(device=args.device, language=args.language, 
-                         model=args.model, compute_device=args.compute_device)
+    vc = VoiceController(device=args.device, language=args.language,
+                         model=args.model, compute_device=args.compute_device,
+                         mode="open", hotwords=args.hotwords)
 
     vc.start()
     print("Loading model...")
@@ -238,13 +316,15 @@ if __name__ == "__main__":
             if vc.error:
                 print(vc.error)
                 break
-            if vc.is_ready():
-                text = vc.get_text()
-                if text:
-                    print(f"heard: {text}")
-            time.sleep(0.2)
+            for e in vc.get_shadow_events():
+                lat = (f"{e['transcribed'] - e['speech_end']:.2f}s"
+                       if e["transcribed"] is not None else "-")
+                print(f"[{e['source']}] {e['duration']:.2f}s audio, speech_end->text {lat}, "
+                      f"delivered={e['delivered']}: {e['text']!r}"
+                      f"  rejected={e.get('rejected')!r}")
+            vc.get_utterance()   # keep the delivery slot drained
+            time.sleep(0.05)
     except KeyboardInterrupt:
         pass
     finally:
         vc.stop()
-
